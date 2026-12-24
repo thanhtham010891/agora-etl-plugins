@@ -304,6 +304,9 @@ class PostgresSink(PostgresSinkCompatMixin, BaseSink[T], Generic[T]):
     async def validate_upsert_constraint(self) -> None:
         await self._lifecycle_runtime.validate_upsert_constraint()
 
+    def has_pending_writes(self) -> bool:
+        return bool(self._buffer)
+
     async def write(self, record: T) -> None:
         await self._write_buffer.write(record)
 

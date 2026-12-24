@@ -179,6 +179,12 @@ class KafkaDLQSink(DLQSink):
     async def close(self) -> None:
         await self._sink.close()
 
+    def has_pending_writes(self) -> bool:
+        return self._sink.has_pending_writes()
+
+    async def flush(self) -> None:
+        await self._sink.flush()
+
     async def write(self, record: DLQRecord) -> None:
         await self._surface.write(record)
 

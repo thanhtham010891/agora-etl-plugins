@@ -140,4 +140,9 @@ class PostgresPoisonRuntime:
             for row in failed_rows
         ]
         await poison_sink.write_batch(records)
+        # Clearing the buffer lets the checkpoint pass these rows, so a DLQ sink
+        # that buffers must store them first.
+        flush = getattr(poison_sink, "flush", None)
+        if callable(flush):
+            await flush()
         self._clear_buffer_prefix(len(failed_rows))

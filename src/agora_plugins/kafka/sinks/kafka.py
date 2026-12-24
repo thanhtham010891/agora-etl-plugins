@@ -145,6 +145,11 @@ class KafkaSink(BaseSink[T], Generic[T]):
         )
         self._producer: AIOKafkaProducer | None = None
         self._pending_acks: deque[Any] = deque()
+        # Acks at the head of the queue that belong to previous write calls.
+        self._earlier_ack_count = 0
+        self._sends_since_drained = 0
+        # A failed ack of a previous write, not yet raised by flush().
+        self._unreported_delivery_error: Exception | None = None
         self._serializer_open = False
         serializer_call = type(serializer).__call__ if callable(serializer) else None
         self._serializer_is_async = iscoroutinefunction(serializer) or iscoroutinefunction(
@@ -227,16 +232,22 @@ class KafkaSink(BaseSink[T], Generic[T]):
                     try:
                         await producer.stop()
                     finally:
-                        self._pending_acks.clear()
+                        self._forget_pending_acks()
                 logger.info("kafka_sink_closed", topic=self._topic)
         finally:
             await self._close_serializer()
 
+    def has_pending_writes(self) -> bool:
+        """Whether earlier sends still lack a broker acknowledgement."""
+        return bool(self._pending_acks) or self._unreported_delivery_error is not None
+
     async def write(self, record: T) -> None:
         if self._producer is None:
             raise RuntimeError("KafkaSink.open() was not called")
+        self._earlier_ack_count = len(self._pending_acks)
         try:
             await self._enqueue_send(record)
+            await self._drain_if_overdue()
         except KafkaError as exc:
             logger.exception("kafka_sink_send_error", topic=self._topic, error=str(exc))
             raise
@@ -251,6 +262,11 @@ class KafkaSink(BaseSink[T], Generic[T]):
         await self._write_batch_unwrapped(records)
 
     async def _write_batch_unwrapped(self, records: list[T]) -> None:
+        self._earlier_ack_count = len(self._pending_acks)
+        await self._send_batch(records)
+        await self._drain_if_overdue()
+
+    async def _send_batch(self, records: list[T]) -> None:
         if self._message_fn is not None:
             for record in records:
                 await self._enqueue_send(record)
@@ -274,9 +290,7 @@ class KafkaSink(BaseSink[T], Generic[T]):
                 headers=headers,
                 timestamp_ms=timestamp_ms,
             )
-            self._pending_acks.append(delivery)
-            if len(self._pending_acks) >= self._max_pending_acks:
-                await self._await_oldest_ack()
+            await self._track_delivery(delivery)
 
     async def flush(self) -> None:
         if self._producer is None:
@@ -331,7 +345,7 @@ class KafkaSink(BaseSink[T], Generic[T]):
         abort = getattr(producer, "abort_transaction", None)
         if not callable(abort):
             raise TypeError("Kafka producer does not support transactions.")
-        self._pending_acks.clear()
+        self._forget_pending_acks()
         result = abort()
         if isawaitable(result):
             await result
@@ -358,7 +372,11 @@ class KafkaSink(BaseSink[T], Generic[T]):
             headers=publish_message.headers,
             timestamp_ms=publish_message.timestamp_ms,
         )
+        await self._track_delivery(delivery)
+
+    async def _track_delivery(self, delivery: Any) -> None:
         self._pending_acks.append(delivery)
+        self._sends_since_drained += 1
         if len(self._pending_acks) >= self._max_pending_acks:
             await self._await_oldest_ack()
 
@@ -446,11 +464,51 @@ class KafkaSink(BaseSink[T], Generic[T]):
         if not self._pending_acks:
             return
         delivery = self._pending_acks.popleft()
-        await delivery
+        from_earlier_write = self._earlier_ack_count > 0
+        if from_earlier_write:
+            self._earlier_ack_count -= 1
+        try:
+            await delivery
+        except BaseException as exc:
+            # The caller will blame the record it is writing now. Remember that
+            # an earlier one was lost, so no checkpoint moves past it.
+            if from_earlier_write and self._unreported_delivery_error is None:
+                self._unreported_delivery_error = (
+                    exc
+                    if isinstance(exc, Exception)
+                    else RuntimeError("Waiting for a Kafka delivery confirmation was interrupted.")
+                )
+                logger.warning(
+                    "kafka_sink_earlier_delivery_lost", topic=self._topic, error=str(exc)
+                )
+            raise
 
-    async def _drain_pending_acks(self) -> None:
+    async def _await_all_acks(self) -> None:
         while self._pending_acks:
             await self._await_oldest_ack()
+        self._sends_since_drained = 0
+
+    async def _drain_if_overdue(self) -> None:
+        """Empty the ack window now and then.
+
+        A sliding window alone never empties under constant load, and the
+        runtime can only save checkpoints while nothing is pending.
+        """
+        if self._sends_since_drained >= 2 * self._max_pending_acks:
+            await self._await_all_acks()
+
+    async def _drain_pending_acks(self) -> None:
+        self._earlier_ack_count = 0
+        await self._await_all_acks()
+        error, self._unreported_delivery_error = self._unreported_delivery_error, None
+        if error is not None:
+            raise error
+
+    def _forget_pending_acks(self) -> None:
+        self._pending_acks.clear()
+        self._earlier_ack_count = 0
+        self._sends_since_drained = 0
+        self._unreported_delivery_error = None
 
     def _supported_producer_kwargs(self) -> dict[str, Any]:
         kwargs = {

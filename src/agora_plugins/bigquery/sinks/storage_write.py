@@ -279,6 +279,9 @@ class BigQueryStorageWriteSink(BigQueryStorageWriteCompatMixin[T], BaseSink[T], 
     async def close(self) -> None:
         await self._session.close(flush=self.flush)
 
+    def has_pending_writes(self) -> bool:
+        return bool(self._buffer)
+
     async def write(self, record: T) -> None:
         await self._flush_runtime.write(record)
 

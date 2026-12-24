@@ -64,6 +64,9 @@ class S3SinkUploadRuntime(Generic[T]):
         self.last_error: str | None = None
         self.active_partition: str | None = None
         self.active_record_count = 0
+        # Set once the local file is complete. It stays set while an upload is
+        # being retried: reopening a Parquet file would erase its records.
+        self.active_file_closed = False
         self.active_sink: BaseSink[Any] | None = None
         self.active_path: Path | None = None
         self.active_key: str | None = None
@@ -113,7 +116,13 @@ class S3SinkUploadRuntime(Generic[T]):
         assert self.active_sink is not None
         assert self.active_path is not None
         assert self.active_key is not None
-        await self.active_sink.close()
+        if not self.active_file_closed:
+            await self.active_sink.close()
+            self.active_file_closed = True
+        if self.active_record_count == 0:
+            # Every record of this file was rejected: there is nothing to upload.
+            self._reset_active_file()
+            return
         body = await asyncio.to_thread(self.active_path.read_bytes)
         client = self._client_provider()
         assert client is not None
@@ -133,17 +142,22 @@ class S3SinkUploadRuntime(Generic[T]):
         self.last_uploaded_key = self.active_key
         self.last_upload_at = self._now_utc()
         self.last_error = None
-        with contextlib.suppress(FileNotFoundError):
-            self.active_path.unlink()
+        self._reset_active_file()
+        self.file_index += 1
+
+    def _reset_active_file(self) -> None:
+        if self.active_path is not None:
+            with contextlib.suppress(FileNotFoundError):
+                self.active_path.unlink()
         self.active_partition = None
         self.active_sink = None
         self.active_path = None
         self.active_key = None
         self.active_record_count = 0
-        self.file_index += 1
+        self.active_file_closed = False
 
     async def flush_active_file(self) -> None:
-        if self.active_sink is not None:
+        if self.active_sink is not None and not self.active_file_closed:
             await self.active_sink.flush()
 
     def build_local_sink(self, temp_path: Path) -> BaseSink[Any]:

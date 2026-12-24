@@ -130,14 +130,18 @@ class S3Sink(BaseSink[T], Generic[T]):
             if asyncio.iscoroutine(result):
                 await result
 
+    def has_pending_writes(self) -> bool:
+        # Records reach S3 only when their whole file is uploaded; flush() just
+        # writes the local temporary file.
+        return self._upload_runtime.active_record_count > 0
+
     async def write(self, record: T) -> None:
         if self._client is None:
             await self.open()
         partition = self._upload_runtime.normalize_partition(self._partition_path_fn(record))
-        if (
-            self._upload_runtime.active_sink is not None
-            and self._upload_runtime.active_partition != partition
-            and self._upload_runtime.active_record_count > 0
+        if self._upload_runtime.active_sink is not None and (
+            self._upload_runtime.active_file_closed
+            or self._upload_runtime.active_partition != partition
         ):
             await self._upload_runtime.finalize_active_file()
         if self._upload_runtime.active_sink is None:
