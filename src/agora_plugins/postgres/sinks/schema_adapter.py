@@ -79,6 +79,10 @@ class PostgresSchemaAdapter(BaseSink[T], Generic[T]):
         if callable(validate_upsert_constraint):
             await validate_upsert_constraint()
 
+    def has_pending_writes(self) -> bool:
+        has_pending = getattr(self._sink, "has_pending_writes", None)
+        return callable(has_pending) and has_pending() is True
+
     async def write(self, record: T) -> None:
         await self._ensure_schema_applied()
         await self._sink.write(record)

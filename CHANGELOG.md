@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.4 (December 24, 2026)
+
+- Raised the core compatibility floor to `agora-etl>=0.4.7,<1`.
+- PostgreSQL, BigQuery, S3, and Kafka sinks now report buffered records through
+  `has_pending_writes()`, so checkpoints and success hooks wait until records
+  are stored. Checkpoints are saved less often as a result.
+- `BigQuerySink(write_disposition="truncate")` now refuses to resume from a
+  checkpoint, because it would replace rows that are not read again.
+- `KafkaSink` now reports a failed delivery from an earlier write on `flush()`
+  and `close()` instead of losing track of it.
+- `KafkaDLQSink.flush()` now waits for broker acknowledgements, and
+  `PostgresSink` flushes its poison-record sink before discarding rows.
+- `S3Sink` no longer loses Parquet records when a failed upload is retried, no
+  longer uploads files without records, and no longer writes a record into the
+  partition of a previously rejected one.
+- Removed `orjson` from the `s3` and `all` extras because of its unpatched
+  vulnerabilities.
+
 ## 0.4.3 (July 25, 2026)
 
 - Raised the core compatibility floor to `agora-etl>=0.4.6,<1`. This is a

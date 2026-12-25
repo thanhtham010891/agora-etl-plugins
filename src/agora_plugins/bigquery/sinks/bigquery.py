@@ -208,6 +208,13 @@ class BigQuerySink(BaseSink[T], Generic[T]):
             if asyncio.iscoroutine(result):
                 await result
 
+    def has_pending_writes(self) -> bool:
+        return bool(self._buffer)
+
+    def output_replaced_on_open(self) -> str | None:
+        # The first load job of a truncating sink replaces the whole table.
+        return f"BigQuery table {self._table}" if self._truncate_pending else None
+
     async def write(self, record: T) -> None:
         await self._flush_runtime.write(record)
 
